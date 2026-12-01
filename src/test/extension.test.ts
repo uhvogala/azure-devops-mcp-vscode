@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import { GitVersionType } from 'azure-devops-node-api/interfaces/GitInterfaces';
 import {
 	CheckoutPullRequestBranchArguments,
+	createPullRequestMcpProvider,
 	PullRequestCommandBridge,
 	PullRequestReviewStateArguments,
 	PullRequestReviewStateStore,
@@ -22,7 +23,7 @@ import { PipelineWatchStore, waitForPipelineWatchResult } from '../pipeline-watc
 import { experimentalPipelineListenersEnabled, inspectPipelineListenerHost, installPipelineRuntimeCompanion, nativePipelineListenerInputSchema, NativePipelineListenerTool } from '../pipeline-listener-tools';
 import { pipelineListenerCommand, pipelineListenerHandoffSchema, pipelineTerminalInput, selectPipelineTerminalTool } from '../pipeline-listeners';
 import { createPipelineRuntimeTools, PipelineRuntimeSession } from '../pipeline-runtime';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 
 suite('Pipeline listener routes', () => {
@@ -368,10 +369,18 @@ suite('Pipeline watch prototype', () => {
 });
 
 suite('Azure DevOps PRs (MCP) extension', () => {
-	async function verifyPipelineCatalog(experimentalListeners: boolean): Promise<void> {
-		const child = spawn(process.execPath, [join(__dirname, '..', '..', 'dist', 'mcp-server.js')], {
-			env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', AZURE_DEVOPS_ACCESS_TOKEN: 'unused-test-token', AZURE_DEVOPS_ACCESS_TOKEN_URL: undefined,
-				AZURE_DEVOPS_EXPERIMENTAL_PIPELINE_LISTENERS: String(experimentalListeners) },
+	const serverPath = join(__dirname, '..', '..', 'dist', 'mcp-server.js');
+	async function verifyPipelineCatalog(launch: vscode.McpStdioServerDefinition, experimentalListeners: boolean, workspace?: object): Promise<void> {
+		const child = spawn(launch.command, launch.args, {
+			env: {
+				...process.env,
+				ELECTRON_RUN_AS_NODE: '1',
+				AZURE_DEVOPS_ACCESS_TOKEN: undefined,
+				AZURE_DEVOPS_ACCESS_TOKEN_URL: undefined,
+				AZURE_DEVOPS_DIFF_COMMAND_TOKEN: undefined,
+				AZURE_DEVOPS_BRIDGE_TOKEN_FILE: undefined,
+				...Object.fromEntries(Object.entries(launch.env).map(([key, value]) => [key, value === null ? undefined : String(value)])),
+			},
 			stdio: ['pipe', 'pipe', 'pipe'],
 		});
 		const exited = new Promise<void>((resolve, reject) => {
@@ -444,6 +453,10 @@ suite('Azure DevOps PRs (MCP) extension', () => {
 			assert.match(resource.contents[0].text, /--review-surface-radius/);
 			assert.match(resource.contents[0].text, /pipeline-log-line/);
 			assert.match(resource.contents[0].text, /Show run status/);
+			if (workspace) {
+				const result = await request(4, 'tools/call', { name: 'get_workspace_repositories', arguments: {} });
+				assert.deepStrictEqual(result.structuredContent, workspace);
+			}
 		} finally {
 			clearTimeout(timeout);
 			lines.close();
@@ -452,14 +465,47 @@ suite('Azure DevOps PRs (MCP) extension', () => {
 		}
 	}
 
-	test('advertises pipeline capabilities and agent workflows over MCP stdio before authentication', async function () {
+	test('launches the discovered MCP definition and uses its workspace bridge without resolving or signing in', async function () {
 		this.timeout(15_000);
-		await verifyPipelineCatalog(false);
+		const workspace = { repositories: [{ organization: 'example-org', project: 'example-project', repository: 'example-repository' }] };
+		const sharedState = new SharedWorkspaceStateStore({ get: <T>(_key: string, value?: T): T => value as T, update: async () => {} });
+		let authRequests = 0;
+		const bridge = new PullRequestCommandBridge(
+			async () => {}, async () => {}, async () => '', async () => workspace, sharedState,
+			async () => { authRequests++; throw new Error('Discovery must not request Azure DevOps authentication'); },
+		);
+		const cancellation = new vscode.CancellationTokenSource();
+		let tokenFile: string | undefined;
+		try {
+			const provider = createPullRequestMcpProvider(serverPath, 'test', bridge);
+			const launch = (await provider.provideMcpServerDefinitions(cancellation.token))?.[0];
+			assert.ok(launch);
+			assert.ok(!('AZURE_DEVOPS_DIFF_COMMAND_TOKEN' in launch.env));
+			assert.ok(!('AZURE_DEVOPS_ACCESS_TOKEN' in launch.env));
+			const path = launch.env.AZURE_DEVOPS_BRIDGE_TOKEN_FILE;
+			assert.ok(typeof path === 'string');
+			tokenFile = path;
+			if (process.platform !== 'win32') {
+				assert.strictEqual((await stat(tokenFile)).mode & 0o777, 0o600);
+			}
+			await verifyPipelineCatalog(launch, false, workspace);
+			assert.strictEqual(authRequests, 0);
+		} finally {
+			cancellation.dispose();
+			bridge.dispose();
+			sharedState.dispose();
+		}
+		assert.ok(tokenFile);
+		await assert.rejects(stat(tokenFile), { code: 'ENOENT' });
 	});
 
 	test('keeps the task experiment behind explicit stdio opt-in', async function () {
 		this.timeout(15_000);
-		await verifyPipelineCatalog(true);
+		const launch = new vscode.McpStdioServerDefinition(mcpServerLabel, process.execPath, [serverPath], {
+			AZURE_DEVOPS_ACCESS_TOKEN: 'unused-test-token',
+			AZURE_DEVOPS_EXPERIMENTAL_PIPELINE_LISTENERS: 'true',
+		});
+		await verifyPipelineCatalog(launch, true);
 	});
 
 	test('unblocks a pending token lookup when sign-in succeeds', async () => {

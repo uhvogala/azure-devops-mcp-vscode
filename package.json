@@ -3,7 +3,7 @@
   "publisher": "aitostack",
   "displayName": "Azure DevOps PRs and Pipelines (MCP)",
   "description": "Azure DevOps pull request reviews, drafts, and CI pipeline execution, editing, and monitoring for VS Code agents and GitHub Copilot Chat through MCP.",
-  "version": "0.0.93",
+  "version": "0.0.94",
   "icon": "resources/marketplace-icon.png",
   "license": "MIT",
   "repository": {

@@ -11,10 +11,12 @@ import {
 } from 'azure-devops-node-api/interfaces/GitInterfaces';
 import { createServer, IncomingMessage, Server, ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { AzureDevOpsAuthentication } from './authentication';
 import { loadPullRequestReview } from './pull-request-review';
 import { mcpServerLabel } from './mcp-guidance';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { PipelineWatchStore, pipelineWatchCommandSchema } from './pipeline-watch';
 import { experimentalPipelineListenersEnabled, inspectPipelineListenerHost, registerPipelineListenerTool } from './pipeline-listener-tools';
 
@@ -479,6 +481,7 @@ async function streamToString(stream: NodeJS.ReadableStream): Promise<string> {
 
 export class PullRequestCommandBridge implements vscode.Disposable {
 	private readonly token = randomBytes(32).toString('hex');
+	private tokenFile: string | undefined;
 	private server: Server | undefined;
 	private startPromise: Promise<number> | undefined;
 	private readonly pipelineWatches: PipelineWatchStore;
@@ -516,9 +519,32 @@ export class PullRequestCommandBridge implements vscode.Disposable {
 		};
 	}
 
+	public async getMcpLaunchEnvironment(): Promise<Record<string, string>> {
+		const environment = await this.getServerEnvironment();
+		delete environment.AZURE_DEVOPS_DIFF_COMMAND_TOKEN;
+		if (!this.tokenFile) {
+			const directory = mkdtempSync(join(tmpdir(), 'azure-devops-mcp-'));
+			const tokenFile = join(directory, 'bridge-token');
+			try {
+				writeFileSync(tokenFile, this.token, { flag: 'wx', mode: 0o600 });
+			} catch (error) {
+				rmSync(tokenFile, { force: true });
+				rmdirSync(directory);
+				throw error;
+			}
+			this.tokenFile = tokenFile;
+		}
+		return { ...environment, AZURE_DEVOPS_BRIDGE_TOKEN_FILE: this.tokenFile };
+	}
+
 	public dispose(): void {
 		this.pipelineWatches.dispose();
 		this.server?.close();
+		if (this.tokenFile) {
+			rmSync(this.tokenFile, { force: true });
+			rmdirSync(dirname(this.tokenFile));
+			this.tokenFile = undefined;
+		}
 	}
 
 	public async controlPipelineWatch(input: unknown): Promise<Record<string, unknown>> {
@@ -1417,30 +1443,27 @@ export function activate(context: vscode.ExtensionContext): void {
 			}
 			await openPullRequestFileDiff(arguments_);
 		}),
-		vscode.lm.registerMcpServerDefinitionProvider(providerId, {
-			provideMcpServerDefinitions: () => [
-				new vscode.McpStdioServerDefinition(
-					mcpServerLabel,
-					process.execPath,
-					[context.asAbsolutePath('dist/mcp-server.js')],
-					{},
-					context.extension.packageJSON.version,
-				),
-			],
-			resolveMcpServerDefinition: async server => {
-				if (!(server instanceof vscode.McpStdioServerDefinition)) {
-					return undefined;
-				}
-
-				server.env = {
-					...await commandBridge.getServerEnvironment(),
-					AZURE_DEVOPS_EXPERIMENTAL_PIPELINE_LISTENERS: String(experimentalPipelineListenersEnabled()),
-				};
-				return server;
-			},
-		}),
+		vscode.lm.registerMcpServerDefinitionProvider(providerId, createPullRequestMcpProvider(
+			context.asAbsolutePath('dist/mcp-server.js'), context.extension.packageJSON.version, commandBridge,
+		)),
 	);
 	void updatePrDocumentContext(vscode.window.activeTextEditor);
+}
+
+export function createPullRequestMcpProvider(
+	serverPath: string,
+	version: string,
+	commandBridge: PullRequestCommandBridge,
+): vscode.McpServerDefinitionProvider<vscode.McpStdioServerDefinition> {
+	return {
+		// Copilot's agent host can launch the discovered definition without resolving it.
+		provideMcpServerDefinitions: async () => [
+			new vscode.McpStdioServerDefinition(mcpServerLabel, process.execPath, [serverPath], {
+				...await commandBridge.getMcpLaunchEnvironment(),
+				AZURE_DEVOPS_EXPERIMENTAL_PIPELINE_LISTENERS: String(experimentalPipelineListenersEnabled()),
+			}, version),
+		],
+	};
 }
 
 export function deactivate(): void {

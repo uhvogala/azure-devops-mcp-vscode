@@ -415,6 +415,16 @@ async function invokeExtensionCommand(urlEnvironment: string, arguments_: object
 }
 
 async function main(): Promise<void> {
+	const bridgeTokenFile = process.env.AZURE_DEVOPS_BRIDGE_TOKEN_FILE;
+	if (bridgeTokenFile !== undefined) {
+		const token = await readFile(bridgeTokenFile, 'utf8').catch(error => {
+			throw new Error('Unable to read the Azure DevOps MCP bridge token. Reload the VS Code window and restart the MCP server.', { cause: error });
+		});
+		if (!/^[a-f0-9]{64}$/.test(token)) {
+			throw new Error('Invalid Azure DevOps MCP bridge token. Reload the VS Code window and restart the MCP server.');
+		}
+		process.env.AZURE_DEVOPS_DIFF_COMMAND_TOKEN = token;
+	}
 	const getAccessToken = createTokenProvider();
 	const experimentalListeners = process.env.AZURE_DEVOPS_EXPERIMENTAL_PIPELINE_LISTENERS === 'true';
 	const server = new McpServer(

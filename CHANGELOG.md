@@ -4,6 +4,10 @@ All notable changes to the "azure-devops-prs-mcp" extension will be documented i
 
 Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
 
+## [0.0.94]
+
+- Fix Copilot agent-host startup when it launches the discovered MCP definition without resolving it first. Keep sign-in on demand and the local bridge token out of the published launch definition.
+
 ## [0.0.93]
 
 - Add project-wide approval discovery, exact approval reads and explicitly confirmed approve/reject decisions using the signed-in user; preserve multi-approver state and refuse changed/non-pending approvals.
