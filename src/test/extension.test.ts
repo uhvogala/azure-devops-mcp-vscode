@@ -1,6 +1,6 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
-import { GitVersionType } from 'azure-devops-node-api/interfaces/GitInterfaces';
+import { CommentThreadStatus, CommentType, GitVersionType } from 'azure-devops-node-api/interfaces/GitInterfaces';
 import {
 	CheckoutPullRequestBranchArguments,
 	createPullRequestMcpProvider,
@@ -10,6 +10,7 @@ import {
 	SharedWorkspaceStateStore,
 } from '../extension';
 import { loadPullRequestReview } from '../pull-request-review';
+import { ThreadStatusName, updateThreadStatus } from '../pull-request-threads';
 import { PullRequestRefreshSnapshot, reviewChanged } from '../pull-request-refresh';
 import { AzureDevOpsAuthentication } from '../authentication';
 import { createPipelineWatchController, createTokenProvider } from '../mcp-server';
@@ -421,6 +422,7 @@ suite('Azure DevOps PRs (MCP) extension', () => {
 			child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
 			const { tools } = await request(2, 'tools/list');
 			for (const name of [
+				'update_pull_request_thread_status',
 				'list_pipelines', 'get_pipeline', 'list_pipeline_runs', 'get_pipeline_run', 'get_pipeline_run_log',
 				'run_pipeline', 'cancel_pipeline_run', 'update_pipeline', 'get_pipeline_yaml', 'update_pipeline_yaml', 'show_pipeline_run', 'show_pipeline_run_log',
 				'watch_pipeline_run', 'list_pipeline_watches', 'stop_pipeline_watch', 'start_pipeline_watch_probe', 'wait_pipeline_run', 'inspect_pipeline_listener',
@@ -440,7 +442,7 @@ suite('Azure DevOps PRs (MCP) extension', () => {
 			}
 			assert.strictEqual(tools.find((tool: { name: string }) => tool.name === 'wait_pipeline_run_task')?.execution?.taskSupport, experimentalListeners ? 'optional' : undefined);
 			assert.match(tools.find((tool: { name: string }) => tool.name === 'get_workspace_repositories').description, /CI pipelines/);
-			for (const name of ['run_pipeline', 'cancel_pipeline_run', 'update_pipeline', 'update_pipeline_yaml', 'update_pipeline_approval', 'set_pipeline_resource_permission']) {
+			for (const name of ['update_pull_request_thread_status', 'run_pipeline', 'cancel_pipeline_run', 'update_pipeline', 'update_pipeline_yaml', 'update_pipeline_approval', 'set_pipeline_resource_permission']) {
 				const tool = tools.find((candidate: { name: string }) => candidate.name === name);
 				assert.ok(tool.inputSchema.required.includes('confirm'));
 				assert.strictEqual(tool.inputSchema.properties.confirm.const, true);
@@ -456,6 +458,16 @@ suite('Azure DevOps PRs (MCP) extension', () => {
 			if (workspace) {
 				const result = await request(4, 'tools/call', { name: 'get_workspace_repositories', arguments: {} });
 				assert.deepStrictEqual(result.structuredContent, workspace);
+				const name = 'update_pull_request_thread_status';
+				assert.deepStrictEqual(tools.find((tool: { name: string }) => tool.name === name).inputSchema.properties.status.enum,
+					['active', 'fixed', 'wontFix', 'closed', 'byDesign', 'pending']);
+				const arguments_ = { organization: 'example-org', project: 'example-project', repository: 'example-repository', pullRequestId: 123, threadId: 42, status: 'fixed' };
+				const unconfirmed = await request(5, 'tools/call', { name, arguments: arguments_ });
+				assert.strictEqual(unconfirmed.isError, true);
+				assert.match(unconfirmed.content[0].text, /confirm/);
+				const invalid = await request(6, 'tools/call', { name, arguments: { ...arguments_, status: 'unknown', confirm: true } });
+				assert.strictEqual(invalid.isError, true);
+				assert.match(invalid.content[0].text, /status/);
 			}
 		} finally {
 			clearTimeout(timeout);
@@ -628,6 +640,7 @@ suite('Azure DevOps PRs (MCP) extension', () => {
 		assert.ok(commands.includes('azure-devops-mcp.signIn'));
 		assert.ok(commands.includes('azure-devops-mcp.openPullRequestFileDiff'));
 		assert.ok(commands.includes('azure-devops-mcp.replyToPullRequestComment'));
+		assert.ok(commands.includes('azure-devops-mcp.changePullRequestThreadStatus'));
 		assert.ok(commands.includes('azure-devops-mcp.addPullRequestComment'));
 		assert.ok(commands.includes('azure-devops-mcp.openLocalPullRequestFile'));
 		assert.ok(commands.includes('azure-devops-mcp.refreshOverview'));
@@ -781,7 +794,7 @@ suite('Azure DevOps PRs (MCP) extension', () => {
 		]);
 	});
 
-	test('loads only source changes since the pull request merge base', async () => {
+	test('loads changes since the merge base and marks only real discussions as editable', async () => {
 		let diffArguments: unknown[] | undefined;
 		const review = await loadPullRequestReview({
 			pullRequestId: 123,
@@ -806,7 +819,13 @@ suite('Azure DevOps PRs (MCP) extension', () => {
 						allChangesIncluded: true,
 					};
 				},
-				getThreads: async () => [],
+				getThreads: async () => [
+					{ id: 1, status: CommentThreadStatus.Fixed, comments: [{ content: 'General' }] },
+					{ id: 2, status: CommentThreadStatus.Pending, comments: [{ content: 'Inline' }, { content: 'Deleted reply', isDeleted: true }],
+						threadContext: { filePath: '/.npmrc', leftFileStart: { line: 7 }, leftFileEnd: { line: 7 } } },
+					{ id: 3, isDeleted: true, comments: [{ content: 'Deleted thread' }] },
+					{ id: 4, comments: [{ content: 'System activity', commentType: CommentType.System }] },
+				],
 			}) as never,
 		});
 
@@ -817,6 +836,57 @@ suite('Azure DevOps PRs (MCP) extension', () => {
 			{ version: 'merge-base-commit', versionType: GitVersionType.Commit },
 			{ version: 'source-commit', versionType: GitVersionType.Commit },
 		]);
+		assert.deepStrictEqual(review.threads.map(({ id, statusName, startLine, comments }) => ({ id, statusName, startLine, comments: comments.map(comment => comment.content) })), [
+			{ id: 1, statusName: 'fixed', startLine: undefined, comments: ['General'] },
+			{ id: 2, statusName: 'pending', startLine: 7, comments: ['Inline'] },
+		]);
+	});
+
+	const threadIdentity = { organization: 'example-org', project: 'example-project', repository: 'example-repository', pullRequestId: 123, threadId: 42 };
+
+	test('sends a status-only patch for each Azure DevOps mark and skips unchanged status', async () => {
+		const marks: [ThreadStatusName, CommentThreadStatus][] = [
+			['fixed', CommentThreadStatus.Fixed], ['wontFix', CommentThreadStatus.WontFix], ['closed', CommentThreadStatus.Closed],
+			['byDesign', CommentThreadStatus.ByDesign], ['pending', CommentThreadStatus.Pending], ['active', CommentThreadStatus.Active],
+		];
+		const thread = { id: 42, comments: [{ content: 'Discussion' }], status: CommentThreadStatus.Active };
+		let writes = 0;
+		const api: Parameters<typeof updateThreadStatus>[0] = {
+			getPullRequestThread: async (...identity) => {
+				assert.deepStrictEqual(identity, ['example-repository', 123, 42, 'example-project']);
+				return thread;
+			},
+			updateThread: async (patch, ...identity) => {
+				assert.deepStrictEqual(identity, ['example-repository', 123, 42, 'example-project']);
+				const expected = marks[writes++][1];
+				assert.deepStrictEqual(patch, { status: expected });
+				thread.status = expected;
+				return thread;
+			},
+		};
+		for (const [statusName, status] of marks) {
+			assert.deepStrictEqual(await updateThreadStatus(api, { ...threadIdentity, status: statusName }), { threadId: 42, status, statusName });
+		}
+		await updateThreadStatus(api, { ...threadIdentity, status: 'active' });
+		assert.strictEqual(writes, 6);
+	});
+
+	test('refuses deleted or system-only threads and does not report an unconfirmed update as successful', async () => {
+		const change = { ...threadIdentity, status: 'fixed' } as const;
+		const thread = { id: 42, status: CommentThreadStatus.Active };
+		for (const ineligible of [
+			{ ...thread, isDeleted: true, comments: [{ content: 'Deleted thread' }] },
+			{ ...thread, comments: [{ content: 'System message', commentType: CommentType.System }] },
+		]) {
+			await assert.rejects(updateThreadStatus({
+				getPullRequestThread: async () => ineligible,
+				updateThread: async () => assert.fail('Must not update an ineligible thread'),
+			}, change), /not an editable discussion thread/);
+		}
+		await assert.rejects(updateThreadStatus({
+			getPullRequestThread: async () => ({ ...thread, comments: [{ content: 'Discussion' }] }),
+			updateThread: async () => thread,
+		}, change), /did not confirm the requested status/);
 	});
 
 	test('refreshes a card when any displayed pull request content changes', () => {
@@ -830,6 +900,7 @@ suite('Azure DevOps PRs (MCP) extension', () => {
 			targetCommit: 'target-commit',
 			reviewers: [{ id: 'reviewer-1', displayName: 'Reviewer', vote: 0 }],
 			workItems: [{ id: 123, title: 'Original work item', description: '<p>Original description</p>', type: 'Task', state: 'Active' }],
+			threads: [{ id: 42, statusName: 'active', comments: [{ content: 'Discussion' }] }],
 			changes: [{ path: '/src/example.ts', changeType: 2, commentCount: 0 }],
 		};
 
@@ -842,6 +913,7 @@ suite('Azure DevOps PRs (MCP) extension', () => {
 		assert.strictEqual(reviewChanged(review, { ...review, workItems: [{ id: 123, title: 'Original work item', type: 'Task', state: 'Resolved' }] }), true);
 		assert.strictEqual(reviewChanged(review, { ...review, workItems: [{ id: 123, title: 'Original work item', description: '<p>Updated description</p>', type: 'Task', state: 'Active' }] }), true);
 		assert.strictEqual(reviewChanged(review, { ...review, changes: [{ path: '/src/example.ts', changeType: 2, commentCount: 1 }] }), true);
+		assert.strictEqual(reviewChanged(review, { ...review, threads: [{ id: 42, statusName: 'fixed', comments: [{ content: 'Discussion' }] }] }), true);
 	});
 
 	test('notifies shared state subscribers with an incremented revision', async () => {

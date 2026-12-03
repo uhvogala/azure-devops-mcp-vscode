@@ -15,6 +15,7 @@ import { mkdtempSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { AzureDevOpsAuthentication } from './authentication';
 import { loadPullRequestReview } from './pull-request-review';
+import { confirmedThreadStatusChangeSchema, isDiscussionThread, threadStatusChangeSchema, ThreadStatusChange, threadStatusName, ThreadStatusName, threadStatusOptions, threadStatuses, updateThreadStatus } from './pull-request-threads';
 import { mcpServerLabel } from './mcp-guidance';
 import { dirname, join } from 'node:path';
 import { PipelineWatchStore, pipelineWatchCommandSchema } from './pipeline-watch';
@@ -24,6 +25,7 @@ const providerId = 'azure-devops-mcp.pull-requests';
 const pullRequestContentScheme = 'azure-devops-pr';
 const openPullRequestFileDiffCommand = 'azure-devops-mcp.openPullRequestFileDiff';
 const replyToPullRequestCommentCommand = 'azure-devops-mcp.replyToPullRequestComment';
+const changePullRequestThreadStatusCommand = 'azure-devops-mcp.changePullRequestThreadStatus';
 const addPullRequestCommentCommand = 'azure-devops-mcp.addPullRequestComment';
 const openLocalPullRequestFileCommand = 'azure-devops-mcp.openLocalPullRequestFile';
 const pullRequestsViewId = 'azure-devops-mcp.pullRequests';
@@ -750,6 +752,19 @@ export function activate(context: vscode.ExtensionContext): void {
 	};
 	const renderedCommentThreads = new Map<string, vscode.CommentThread[]>();
 	const commentThreadReferences = new WeakMap<vscode.CommentThread, PullRequestCommentThreadReference>();
+	const renderedThreadStatuses = new WeakMap<vscode.CommentThread, ThreadStatusName>();
+	const displayThreadStatus = (thread: vscode.CommentThread, id: number | undefined, status: ThreadStatusName | undefined): void => {
+		if (status) {renderedThreadStatuses.set(thread, status);}
+		thread.label = `Azure DevOps thread #${id ?? '?'} · ${status ? threadStatuses[status].label : 'Unknown'}`;
+		thread.state = status && status !== 'active' && status !== 'pending'
+			? vscode.CommentThreadState.Resolved
+			: vscode.CommentThreadState.Unresolved;
+	};
+	const changeThreadStatus = async (change: ThreadStatusChange) => {
+		const updated = await updateThreadStatus(await getGitApi(change.organization), change);
+		await publishPullRequestCommentChange(change, change);
+		return updated;
+	};
 	const azureComment = (content: string, author: string, timestamp?: Date): vscode.Comment => ({
 		body: new vscode.MarkdownString(content),
 		mode: vscode.CommentMode.Preview,
@@ -791,11 +806,8 @@ export function activate(context: vscode.ExtensionContext): void {
 				return [];
 			}
 			const commentThread = commentController.createCommentThread(uri, range, comments);
-			commentThread.label = `Azure DevOps thread ${thread.id ?? ''}`.trim();
-			commentThread.contextValue = `azure-devops-thread-${thread.id}`;
-			commentThread.state = thread.status === CommentThreadStatus.Active
-				? vscode.CommentThreadState.Unresolved
-				: vscode.CommentThreadState.Resolved;
+			displayThreadStatus(commentThread, thread.id, threadStatusName(thread.status));
+			commentThread.contextValue = isDiscussionThread(thread) ? 'azure-devops-thread-editable' : 'azure-devops-thread';
 			commentThread.canReply = false;
 			if (thread.id !== undefined) {
 				commentThreadReferences.set(commentThread, {
@@ -919,11 +931,12 @@ export function activate(context: vscode.ExtensionContext): void {
 	const sharedState = new SharedWorkspaceStateStore(context.workspaceState);
 	context.subscriptions.push(sharedState);
 	const reviewStateStore = new PullRequestReviewStateStore(sharedState);
-	const publishPullRequestCommentChange = async ({ organization, project, repository, pullRequestId }: PullRequestReviewStateArguments): Promise<void> => {
+	const publishPullRequestCommentChange = async ({ organization, project, repository, pullRequestId }: PullRequestReviewStateArguments, threadStatusChange?: ThreadStatusChange): Promise<void> => {
 		await sharedState.update<Record<string, unknown>>(repositoryRefreshStateKey({ organization, project, repository }), {}, value => ({
 			...value,
 			changedAt: Date.now(),
 			pullRequestId,
+			threadStatusChange: threadStatusChange ?? null,
 		}));
 	};
 	let reviewWebview: vscode.WebviewView | undefined;
@@ -1225,6 +1238,11 @@ export function activate(context: vscode.ExtensionContext): void {
 								if (!isPullRequestReviewStateArguments(arguments_) || arguments_.path === undefined || arguments_.reviewed === undefined) {throw new Error('Invalid review state request.');}
 								await reviewStateStore.setFileReviewed({ ...arguments_, path: arguments_.path, reviewed: arguments_.reviewed });
 								break;
+							case 'update_pull_request_thread_status': {
+								const { confirm: _confirm, ...change } = confirmedThreadStatusChangeSchema.parse(arguments_);
+								result.structuredContent = await changeThreadStatus(change);
+								break;
+							}
 							case 'set_shared_state': {
 								if (!isSharedStateRequest(arguments_)) {throw new Error('Invalid shared state request.');}
 								const defaultValue = arguments_.defaultValue ?? null;
@@ -1320,6 +1338,22 @@ export function activate(context: vscode.ExtensionContext): void {
 	registerPipelineListenerTool(context, input => commandBridge.controlPipelineWatch(input));
 	context.subscriptions.push(sharedState.onDidChange(change => {
 		void reviewWebview?.webview.postMessage({ type: 'sharedStateChanged', change });
+		const value = change.value;
+		if (value && typeof value === 'object' && 'threadStatusChange' in value) {
+			const parsed = threadStatusChangeSchema.safeParse(value.threadStatusChange);
+			if (parsed.success && change.key === repositoryRefreshStateKey(parsed.data)) {
+				const update = parsed.data;
+				for (const threads of renderedCommentThreads.values()) {
+					for (const thread of threads) {
+						const reference = commentThreadReferences.get(thread);
+						if (reference?.threadId === update.threadId && reference.pullRequestId === update.pullRequestId
+							&& repositoryKey(reference) === repositoryKey(update)) {
+							displayThreadStatus(thread, update.threadId, update.status);
+						}
+					}
+				}
+			}
+		}
 		if (change.key === pullRequestDraftIndexKey) {
 			void refreshDrafts();
 		}
@@ -1434,6 +1468,21 @@ export function activate(context: vscode.ExtensionContext): void {
 			});
 			if (text) {
 				await addAzureDevOpsReply(thread, text);
+			}
+		}),
+		vscode.commands.registerCommand(changePullRequestThreadStatusCommand, async (thread?: vscode.CommentThread) => {
+			const reference = thread && commentThreadReferences.get(thread);
+			if (!thread || !reference || thread.contextValue !== 'azure-devops-thread-editable') {
+				throw new Error('Select an Azure DevOps discussion thread in a pull request diff.');
+			}
+			const current = renderedThreadStatuses.get(thread);
+			const selected = await vscode.window.showQuickPick(threadStatusOptions.map(({ name, label }) => ({
+				name,
+				label,
+				description: name === current ? 'Current status' : undefined,
+			})), { placeHolder: `Change status of Azure DevOps thread #${reference.threadId}` });
+			if (selected && selected.name !== current) {
+				await changeThreadStatus({ ...reference, status: selected.name });
 			}
 		}),
 		vscode.workspace.registerTextDocumentContentProvider(pullRequestContentScheme, contentProvider),

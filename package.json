@@ -3,7 +3,7 @@
   "publisher": "aitostack",
   "displayName": "Azure DevOps PRs and Pipelines (MCP)",
   "description": "Azure DevOps pull request reviews, drafts, and CI pipeline execution, editing, and monitoring for VS Code agents and GitHub Copilot Chat through MCP.",
-  "version": "0.0.94",
+  "version": "0.0.95",
   "icon": "resources/marketplace-icon.png",
   "license": "MIT",
   "repository": {
@@ -121,6 +121,11 @@
         "category": "Azure DevOps PRs (MCP)"
       },
       {
+        "command": "azure-devops-mcp.changePullRequestThreadStatus",
+        "title": "Change Azure DevOps Thread Status",
+        "category": "Azure DevOps PRs (MCP)"
+      },
+      {
         "command": "azure-devops-mcp.addPullRequestComment",
         "title": "Add Azure DevOps Comment",
         "category": "Azure DevOps PRs (MCP)",
@@ -162,12 +167,21 @@
         {
           "command": "azure-devops-mcp.installPipelineRuntimePrototype",
           "when": "config.azure-devops-mcp.experimentalPipelineListeners"
+        },
+        {
+          "command": "azure-devops-mcp.changePullRequestThreadStatus",
+          "when": "false"
         }
       ],
       "comments/commentThread/title": [
         {
           "command": "azure-devops-mcp.replyToPullRequestComment",
           "when": "commentThread =~ /azure-devops-thread/",
+          "group": "navigation"
+        },
+        {
+          "command": "azure-devops-mcp.changePullRequestThreadStatus",
+          "when": "commentThread == azure-devops-thread-editable",
           "group": "navigation"
         }
       ],

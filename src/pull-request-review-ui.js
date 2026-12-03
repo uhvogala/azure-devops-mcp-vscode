@@ -59,6 +59,7 @@ function actionError(result, fallback) {
 }
 
 export function renderPullRequestReview(root, review, callAction) {
+	const discussionOpen = root.querySelector('details.discussion')?.open ?? false;
 	root.replaceChildren();
 	const run = async (name, arguments_, errorTarget) => {
 		root.classList.add('is-loading');
@@ -209,6 +210,88 @@ export function renderPullRequestReview(root, review, callAction) {
 	summaryText.innerHTML = DOMPurify.sanitize(marked.parse(review.description || 'No description provided.'));
 	summary.append(summaryTitle, summaryText);
 
+	const discussion = element('details', 'discussion');
+	discussion.open = discussionOpen;
+	const discussionTitle = element('summary', 'section-title');
+	const threads = review.threads ?? [];
+	discussionTitle.textContent = `Discussion (${threads.length})`;
+	discussion.append(discussionTitle);
+	const threadList = element('div', 'discussion-list');
+	if (threads.length === 0) {threadList.textContent = 'No discussion threads';}
+	for (const thread of threads) {
+		const row = element('article', 'discussion-thread');
+		const header = element('div', 'discussion-thread-header');
+		const location = element('strong');
+		location.textContent = `#${thread.id} · ${thread.filePath ? `${thread.filePath}${thread.startLine ? `:${thread.startLine}` : ''}` : 'General comment'}`;
+		const controls = element('form', 'discussion-thread-controls');
+		const statusOptions = review.threadStatusOptions ?? [];
+		const selector = element('select');
+		selector.setAttribute('aria-label', `Status of thread #${thread.id}`);
+		if (!thread.statusName) {
+			const unknown = element('option');
+			unknown.value = '';
+			unknown.textContent = 'Unknown';
+			unknown.disabled = true;
+			selector.append(unknown);
+		}
+		for (const { name, label } of statusOptions) {
+			const option = element('option');
+			option.value = name;
+			option.textContent = label;
+			selector.append(option);
+		}
+		selector.value = thread.statusName ?? '';
+		const apply = element('button');
+		apply.type = 'submit';
+		apply.textContent = 'Change status';
+		apply.disabled = true;
+		const error = element('div', 'action-error');
+		error.setAttribute('role', 'alert');
+		selector.addEventListener('change', () => {
+			apply.disabled = !selector.value || selector.value === thread.statusName;
+			error.textContent = '';
+		});
+		controls.addEventListener('submit', async event => {
+			event.preventDefault();
+			if (apply.disabled) {return;}
+			const desired = selector.value;
+			apply.disabled = true;
+			selector.disabled = true;
+			error.textContent = '';
+			const result = await run('update_pull_request_thread_status', {
+				organization: review.organization, project: review.project, repository: review.repository,
+				pullRequestId: review.id, threadId: thread.id, status: desired, confirm: true,
+			}, error);
+			const updated = result?.structuredContent;
+			if (updated?.threadId === thread.id && updated.statusName === desired) {
+				thread.status = updated.status;
+				thread.statusName = updated.statusName;
+				selector.querySelector('option[value=""]')?.remove();
+			} else if (result) {
+				error.textContent = 'Azure DevOps did not confirm the requested status. Refresh the discussion before retrying.';
+			}
+			selector.value = thread.statusName ?? '';
+			selector.disabled = false;
+		});
+		controls.append(selector, apply);
+		header.append(location, controls);
+		row.append(header, error);
+		for (const comment of thread.comments) {
+			const body = element('div', 'discussion-comment');
+			const author = element('div', 'discussion-author');
+			author.textContent = comment.author || 'Azure DevOps user';
+			const text = element('div', 'markdown');
+			text.innerHTML = DOMPurify.sanitize(marked.parse(comment.content || ''), {
+				ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'del', 'code', 'pre', 'blockquote', 'ul', 'ol', 'li', 'a'],
+				ALLOWED_ATTR: ['href', 'title'],
+			});
+			body.append(author, text);
+			row.append(body);
+		}
+		threadList.append(row);
+	}
+	discussion.append(threadList);
+
 	const files = element('section', 'files');
 	const filesSectionHeader = element('div', 'section-heading');
 	const filesSectionTitle = element('h2', 'section-title');
@@ -278,5 +361,5 @@ export function renderPullRequestReview(root, review, callAction) {
 		fileList.append(row);
 	}
 	files.append(filesSectionHeader, fileList);
-	root.append(header, branches, approvals, workItems, summary, files);
+	root.append(header, branches, approvals, workItems, summary, discussion, files);
 }

@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import * as VSSInterfaces from 'azure-devops-node-api/interfaces/common/VSSInterfaces';
 import * as z from 'zod/v4';
 import { loadPullRequestReview, reviewerSummary } from './pull-request-review';
+import { confirmedThreadStatusChangeSchema, pullRequestCommentSummary, ThreadStatusChange, updateThreadStatus } from './pull-request-threads';
 import { registerPipelineTools } from './pipeline-tools';
 import { mcpServerInfo, mcpServerInstructions } from './mcp-guidance';
 import { pipelineWatchCommandSchema } from './pipeline-watch';
@@ -173,24 +174,6 @@ function pullRequestResult(pullRequest: GitPullRequest): string {
 	return JSON.stringify(pullRequestSummary(pullRequest), null, 2);
 }
 
-function pullRequestCommentSummary(thread: GitPullRequestCommentThread): Record<string, unknown> {
-	return {
-		id: thread.id,
-		status: thread.status,
-		filePath: thread.threadContext?.filePath,
-		startLine: thread.threadContext?.rightFileStart?.line,
-		endLine: thread.threadContext?.rightFileEnd?.line,
-		comments: (thread.comments ?? [])
-			.filter(comment => !comment.isDeleted)
-			.map(comment => ({
-				id: comment.id,
-				author: comment.author?.displayName,
-				content: comment.content,
-				publishedAt: comment.publishedDate,
-			})),
-	};
-}
-
 async function openPullRequestFileDiff(arguments_: OpenPullRequestFileDiffArguments): Promise<void> {
 	await invokeExtensionCommand('AZURE_DEVOPS_DIFF_COMMAND_URL', arguments_);
 }
@@ -290,7 +273,7 @@ async function setSharedState(key: string, value: unknown, expectedVersion?: num
 	return body as SharedStateWriteResult;
 }
 
-async function publishPullRequestCommentChange({ organization, project, repository, pullRequestId }: PullRequestReviewStateArguments): Promise<void> {
+async function publishPullRequestCommentChange({ organization, project, repository, pullRequestId }: PullRequestReviewStateArguments, threadStatusChange?: ThreadStatusChange): Promise<void> {
 	const key = repositoryRefreshStateKey({ organization, project, repository, pullRequestId });
 	for (;;) {
 		const state = await getSharedState(key, {});
@@ -299,6 +282,7 @@ async function publishPullRequestCommentChange({ organization, project, reposito
 			...value,
 			changedAt: Date.now(),
 			pullRequestId,
+			threadStatusChange: threadStatusChange ?? null,
 		}, state.version);
 		if (result.applied) {
 			return;
@@ -846,6 +830,20 @@ async function main(): Promise<void> {
 					}, null, 2),
 				}],
 			};
+		},
+	);
+
+	server.registerTool(
+		'update_pull_request_thread_status',
+		{
+			title: 'Update Pull Request Thread Status',
+			description: 'Set the status of an Azure DevOps pull request discussion thread. Use list_pull_request_comments to find its thread ID (not a comment ID). Only change a thread status when the user explicitly confirms the thread and new status.',
+			inputSchema: confirmedThreadStatusChangeSchema,
+		},
+		async ({ confirm: _confirm, ...change }) => {
+			const updated = await updateThreadStatus(await getGitApi(change.organization), change);
+			await publishPullRequestCommentChange(change, change);
+			return { content: [{ type: 'text', text: JSON.stringify(updated) }], structuredContent: updated };
 		},
 	);
 

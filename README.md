@@ -64,6 +64,8 @@ The server advertises **Azure DevOps PRs and Pipelines** in its MCP initializati
 
 Use `get_pull_request` only when the user asks to display a pull request: it always opens an interactive review card. Use `get_pull_request_summary` for quiet inspection, reloads, and verification after a mutation; it returns JSON without opening a card. `update_pull_request` also returns JSON only, so existing cards refresh through their normal polling cycle rather than opening a duplicate card.
 
+Open **Discussion** in a review card to change a general or line-level thread's status, or choose **Change Azure DevOps Thread Status** on an inline thread in the native diff editor. The status applies to the whole thread, including replies. Choose **Resolved (fixed)** to resolve or **Active** to reactivate. **Won't fix**, **Closed**, **By design**, and **Pending** are also available. Over MCP, use the thread ID from `list_pull_request_comments`, not an individual comment ID.
+
 Explicit MCP tool calls can start Microsoft sign-in when silent session recovery fails. Concurrent calls share one sign-in attempt, and commands still waiting for authentication resume after sign-in succeeds, including sign-in started from the notification. Cancelled or timed-out sign-in returns an error instead of leaving commands pending. Failed operations are not automatically replayed.
 
 Background refreshes never open interactive sign-in. When authentication is unavailable, the extension shows one actionable sign-in notification every fifteen minutes at most. Agents must not invoke the Sign In command or repeatedly retry authentication failures. Silent session lookups time out after ten seconds, interactive sign-in after forty-five seconds, and MCP token-bridge requests after sixty seconds.
@@ -79,6 +81,7 @@ Background refreshes never open interactive sign-in. When authentication is unav
 | `list_pull_request_comments` | List discussion threads and their file and line locations. |
 | `add_pull_request_comment` | Create a general or line-level Azure DevOps comment. |
 | `reply_to_pull_request_comment` | Reply to an existing discussion thread. |
+| `update_pull_request_thread_status` | Set a discussion thread's status after explicit confirmation of the thread ID and new mark. |
 | `approve_pull_request` | Approve a pull request as the signed-in user. |
 | `checkout_pull_request_branch` | Check out a pull request source or target branch locally. |
 | `set_pull_request_file_reviewed` | Mark a changed file as reviewed or not reviewed. |

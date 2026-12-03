@@ -15,6 +15,7 @@ export interface PullRequestRefreshSnapshot {
 	targetCommit?: string;
 	reviewers?: unknown[];
 	workItems?: unknown[];
+	threads?: unknown[];
 	changes?: ReviewChange[];
 	changesTruncated?: boolean;
 }
@@ -30,6 +31,7 @@ function displayedReviewContent(review: PullRequestRefreshSnapshot) {
 		targetCommit: review.targetCommit,
 		reviewers: review.reviewers ?? [],
 		workItems: review.workItems ?? [],
+		threads: review.threads ?? [],
 		changesTruncated: review.changesTruncated ?? false,
 		changes: (review.changes ?? []).map(({ path, originalPath, changeType, commentCount }) => ({ path, originalPath, changeType, commentCount })),
 	};

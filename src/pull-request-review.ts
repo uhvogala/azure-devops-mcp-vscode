@@ -1,5 +1,6 @@
 import { IGitApi } from 'azure-devops-node-api/GitApi';
 import { GitPullRequest, GitVersionType, IdentityRefWithVote } from 'azure-devops-node-api/interfaces/GitInterfaces';
+import { isDiscussionThread, pullRequestCommentSummary, threadStatusOptions } from './pull-request-threads';
 
 export interface PullRequestIdentity {
 	organization: string;
@@ -32,6 +33,8 @@ export interface PullRequestReview {
 	currentBranch?: string;
 	currentUserId?: string;
 	reviewers: ReturnType<typeof reviewerSummary>[];
+	threads: ReturnType<typeof pullRequestCommentSummary>[];
+	threadStatusOptions: typeof threadStatusOptions;
 	changes: Array<PullRequestReviewChange>;
 	changesTruncated: boolean;
 }
@@ -106,6 +109,8 @@ export async function loadPullRequestReview(
 		targetCommit,
 		currentUserId,
 		reviewers: (pullRequest.reviewers ?? []).map(reviewerSummary),
+		threads: threads.filter(isDiscussionThread).map(pullRequestCommentSummary),
+		threadStatusOptions,
 		changes: (changes.changes ?? []).flatMap(change => {
 			const path = change.item?.path;
 			if (!path || change.item?.isFolder || change.changeType === undefined) {

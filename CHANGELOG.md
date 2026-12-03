@@ -4,6 +4,10 @@ All notable changes to the "azure-devops-prs-mcp" extension will be documented i
 
 Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
 
+## [0.0.95]
+
+- Resolve, reactivate, or change the status of Azure DevOps PR discussion threads in the review cards, inline diff comments, or via the confirmed `update_pull_request_thread_status` MCP tool.
+
 ## [0.0.94]
 
 - Fix Copilot agent-host startup when it launches the discovered MCP definition without resolving it first. Keep sign-in on demand and the local bridge token out of the published launch definition.
